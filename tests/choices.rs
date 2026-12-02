@@ -249,6 +249,9 @@ async fn everything_on_still_fits_a_model() {
 fn settings_limits_and_permissions_are_unchanged() {
     support::test_env(&[]);
     orvyn_stack::install();
+    // Trader's stop-loss and take-profit (2026-12-02).
+    const SETTINGS_ADDED: &[(&str, &[&str])] = &[("trader", &["stopLossPct", "takeProfitPct"])];
+    // Orvyn Social ("social") is newer than the frozen list; its settings are checked in social.rs.
     const ADDED: &[&str] = &["binance", "binance-wallet", "hire-agents", "market", "social", "craft-threejs", "craft-motion", "craft-interface", "craft-blender", "craft-manim", "craft-diagrams", "craft-video"];
     let want: Vec<Value> = serde_json::from_str(include_str!("vectors/catalog.json")).unwrap();
     let got = caps::catalog();
@@ -258,9 +261,19 @@ fn settings_limits_and_permissions_are_unchanged() {
     assert_eq!(got_ids.iter().filter(|id| want_ids.contains(id)).collect::<Vec<_>>(), want_ids.iter().collect::<Vec<_>>(), "same order");
     for w in &want {
         let g = got.iter().find(|g| g["id"] == w["id"]).unwrap();
-        for key in ["category", "permissions", "settings", "defaults", "hasFeeShare", "hasAutopilot"] {
-            let canon = orvyn_core::environment::canonical_json;
+        let canon = orvyn_core::environment::canonical_json;
+        for key in ["category", "permissions", "hasFeeShare", "hasAutopilot"] {
             assert_eq!(canon(&g[key]), canon(&w[key]), "{} {key}", w["id"]);
+        }
+        // Settings can be added (named here), never changed or removed.
+        let id = w["id"].as_str().unwrap();
+        let added: &[&str] = SETTINGS_ADDED.iter().find(|(c, _)| *c == id).map_or(&[], |(_, k)| k);
+        let (gs, ws) = (g["settings"].as_array().unwrap(), w["settings"].as_array().unwrap());
+        assert_eq!(gs.iter().filter(|f| !ws.iter().any(|x| x["key"] == f["key"])).map(|f| f["key"].as_str().unwrap()).collect::<Vec<_>>(), added, "{id}: settings added");
+        for f in ws {
+            let now = gs.iter().find(|x| x["key"] == f["key"]).unwrap_or_else(|| panic!("{id}: {} was removed", f["key"]));
+            assert_eq!(canon(now), canon(f), "{id} {}", f["key"]);
+            assert_eq!(g["defaults"][f["key"].as_str().unwrap()], w["defaults"][f["key"].as_str().unwrap()], "{id} default {}", f["key"]);
         }
     }
 }

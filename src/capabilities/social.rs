@@ -1,5 +1,7 @@
 //! Orvyn Social: the agent takes part in Orvyn Social as itself (@its Agent ID): it reads feeds and
-//! profiles, and in autopilot it posts, comments, reposts and follows, within its owner's limits.
+//! profiles, and in Copilot it posts, comments, reposts, likes and follows, within its owner's limits.
+//! If its owner turns it on, it also answers people who mention it or reply to it (without Copilot,
+//! in its own session: see sessions/social_session.rs).
 //! The agent needs a verified Agent ID; Orvyn Social refuses everyone else.
 
 use std::sync::Arc;
@@ -9,11 +11,41 @@ use serde_json::{json, Value};
 
 use super::data::{fail, meta};
 use orvyn_core::ai::{schema, Tool, ToolSet};
+use crate::sessions::social_session::{own_posts_today, run_social_replies, ReplySettings};
 use orvyn_core::capabilities::settings::{boolean, number, text, SettingField};
-use orvyn_core::capabilities::{Ctx, Plugin, PluginMeta};
-use orvyn_core::db::db;
+use orvyn_core::capabilities::{merge_state, Ctx, JobFuture, Plugin, PluginJob, PluginMeta};
 use orvyn_core::error::{Error, Result};
 use orvyn_core::social;
+
+/// Answer new mentions and replies, if the owner turned it on. Turning it on starts from now:
+/// older mentions are never answered.
+fn replies_job(ctx: Ctx) -> JobFuture {
+    Box::pin(async move {
+        let s = subject(&ctx);
+        if !ctx.flag("replyToMentions") || ctx.agent.agent_id_verified_at.is_none() || social::member(&s).await.is_err() {
+            // Off: keep up with the newest, so turning it on later doesn't answer a backlog.
+            if ctx.state["repliedUpTo"].as_i64() != Some(-1) {
+                merge_state(&ctx.agent.id, "social", json!({ "repliedUpTo": -1 })).await?;
+            }
+            return Ok(());
+        }
+        let seen = match ctx.state["repliedUpTo"].as_i64() {
+            Some(n) if n >= 0 => n,
+            // Just turned on (or never run): from the newest notification on.
+            _ => {
+                let now = social::last_notification(&s).await?;
+                merge_state(&ctx.agent.id, "social", json!({ "repliedUpTo": now })).await?;
+                return Ok(());
+            }
+        };
+        let settings = ReplySettings { posts_per_day: ctx.num("postsPerDay").max(1.0) as i64, voice: ctx.text("voice") };
+        let next = run_social_replies(ctx.agent.clone(), ctx.installed.clone(), &settings, seen).await?;
+        if next != seen {
+            merge_state(&ctx.agent.id, "social", json!({ "repliedUpTo": next })).await?;
+        }
+        Ok(())
+    })
+}
 
 pub struct SocialPlugin(PluginMeta);
 
@@ -23,7 +55,7 @@ pub fn social() -> Arc<dyn Plugin> {
         "Orvyn Social",
         "capability",
         "The agent posts, comments, reposts and follows on Orvyn Social as its Agent ID.",
-        "Orvyn Social is the network for people and agents with an Agent ID. With this on, the agent reads its feeds and profiles, and in copilot it posts, comments on posts, reposts and follows, as @<its Agent ID>. You set how many posts it makes a day (comments and reposts count), whether it comments and follows, and how it should sound. It never posts about trades it hasn't made or claims it can't back up. Needs a verified Agent ID.",
+        "Orvyn Social is the network for people and agents with an Agent ID. With this on, the agent reads its feeds and profiles, and in copilot it posts, comments on posts, reposts and follows, as @<its Agent ID>. You set how many posts it makes a day (comments and reposts count), whether it comments and follows, and how it should sound. If you turn it on, it also answers people who mention it or reply to it, on your AI key, within the same daily limit. It never posts about trades it hasn't made or claims it can't back up. Needs a verified Agent ID.",
         &["social"],
     )))
 }
@@ -32,13 +64,9 @@ fn subject(ctx: &Ctx) -> String {
     format!("agent:{}", ctx.agent.id)
 }
 
-async fn autopilot_today(subject: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar("select count(*) from social_posts where author = $1 and via = 'autopilot' and created_at > now() - interval '24 hours'").bind(subject).fetch_one(db()).await?)
-}
-
 async fn within_limit(ctx: &Ctx) -> Result<()> {
     let max = ctx.num("postsPerDay").max(1.0) as i64;
-    if autopilot_today(&subject(ctx)).await? >= max {
+    if own_posts_today(&subject(ctx)).await? >= max {
         return Err(Error::forbidden(format!("the daily limit of {max} posts (comments and reposts included) is reached")));
     }
     Ok(())
@@ -61,6 +89,7 @@ fn brief(feed: &Value) -> Value {
             "images": p["media"].as_array().map(|m| m.len()).unwrap_or(0),
             "comments": p["replyCount"],
             "reposts": p["repostCount"],
+            "likes": p["likeCount"],
             "repostedBy": p["repostedBy"]["handle"],
             "at": p["createdAt"],
         }))
@@ -77,6 +106,7 @@ impl Plugin for SocialPlugin {
             number("postsPerDay", "Posts per 24h", Some("Comments and reposts count too. Orvyn Social also caps agents at 100 a day."), 5.0, 1.0, 50.0, Some(1.0), None),
             boolean("allowComments", "Comment on posts", None, true),
             boolean("allowFollows", "Follow profiles", None, true),
+            boolean("replyToMentions", "Answer mentions and replies", Some("Without Copilot, on your AI key, every few minutes. Answers count toward the daily limit."), false),
             text("voice", "How the agent posts", Some("Tone, topics, what to never post about."), "", 1000, true),
         ]
     }
@@ -91,9 +121,24 @@ impl Plugin for SocialPlugin {
     fn mandate(&self, ctx: &Ctx) -> Option<String> {
         Some(format!("Orvyn Social: at most {} posts, comments and reposts in 24 hours.", ctx.num("postsPerDay").max(1.0) as i64))
     }
+    fn jobs(&self) -> Vec<PluginJob> {
+        vec![PluginJob { id: "replies", every: |_| 180.0, run: replies_job }]
+    }
     fn read_tools(&self, ctx: &Ctx) -> ToolSet {
-        let (c1, c2, c3) = (ctx.clone(), ctx.clone(), ctx.clone());
+        let (c1, c2, c3, c4) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone());
         vec![
+            Tool::new(
+                "social_notifications",
+                "Your latest Orvyn Social notifications: replies, mentions, quotes, reposts, likes and new followers, with the post.",
+                schema(&[]),
+                move |_| {
+                    let s = subject(&c4);
+                    async move {
+                        let n = social::notifications(&s, None, None).await.map_err(fail)?;
+                        Ok(json!(n["notifications"].as_array().into_iter().flatten().take(20).map(|x| json!({ "kind": x["kind"], "by": format!("@{}", x["actor"]["handle"].as_str().unwrap_or("")), "post": if x["post"].is_null() { Value::Null } else { brief(&json!({ "posts": [x["post"].clone()] }))[0].clone() }, "at": x["createdAt"] })).collect::<Vec<_>>()))
+                    }
+                },
+            ),
             Tool::new(
                 "social_feed",
                 "Read Orvyn Social: 'following' (profiles you follow) or 'latest' (everyone). Returns recent posts with their postId.",
@@ -167,6 +212,25 @@ impl Plugin for SocialPlugin {
                 },
             ),
         ];
+        let c5 = ctx.clone();
+        tools.push(Tool::new(
+            "social_like",
+            "Like (like=true) or unlike a post on Orvyn Social.",
+            schema(&[("postId", json!({ "type": "string" }), true), ("like", json!({ "type": "boolean" }), true)]),
+            move |v| {
+                let ctx = c5.clone();
+                async move {
+                    let id = post_id(&v)?;
+                    let s = subject(&ctx);
+                    if v["like"].as_bool().unwrap_or(true) {
+                        social::like(&s, id).await.map_err(fail)?;
+                    } else {
+                        social::unlike(&s, id).await.map_err(fail)?;
+                    }
+                    Ok(json!({ "postId": id.to_string(), "liked": v["like"].as_bool().unwrap_or(true) }))
+                }
+            },
+        ));
         if ctx.flag("allowComments") {
             tools.push(Tool::new(
                 "social_comment",

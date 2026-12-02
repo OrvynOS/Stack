@@ -17,7 +17,10 @@ use super::data::{fail, meta};
 use orvyn_core::ai::{schema, Tool, ToolSet};
 use orvyn_core::capabilities::settings::{list, number, select, SettingField, Settings};
 use orvyn_core::capabilities::treasury::{adjust_budget, spendable};
-use orvyn_core::capabilities::{json_text, recent_trades, record_trade, Ctx, Installed, Plugin, PluginMeta};
+use crate::exits::{auto_exits, exit_mandate, exit_settings, exit_tools, run_exits, ExitAdapter, ExitLimits};
+use orvyn_core::capabilities::{json_text, recent_trades, record_trade, Ctx, Installed, JobFuture, Plugin, PluginJob, PluginMeta};
+
+const MARKET_HELP: &str = "the token's address";
 use orvyn_core::db::db;
 use orvyn_core::error::{Error, Result};
 use orvyn_core::evm;
@@ -148,6 +151,189 @@ async fn execute(ctx: &Ctx, plan: &Plan) -> Result<Vec<String>> {
     Ok(hashes)
 }
 
+/// Sell `amount` (whole units) of a token for BNB at its current venue, and record the trade.
+/// `protective`: a stop-loss or take-profit, which the daily trade limit doesn't hold back.
+pub async fn sell_spot(ctx: &Ctx, token: &str, amount: &str, rationale: &str, protective: bool) -> Result<Value> {
+    let (token, amount) = (token.to_string(), amount.to_string());
+            let size: f64 = amount.parse().unwrap_or(f64::NAN);
+            let mut venue_used = "pancakeswap".to_string();
+            let r: Result<Value> = async {
+                if !evm::is_address(&token) {
+                    return Err(Error::invalid("token must be an address"));
+                }
+                if ctx.agent.token_address.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&token)) {
+                    return Err(Error::forbidden("the agent never sells its own token"));
+                }
+                // A stop-loss or take-profit isn't held back by the daily limit.
+                if !protective && trades_today(&ctx.agent.id).await? as f64 >= ctx.num("maxTradesPerDay") {
+                    return Err(Error::forbidden(format!("the daily limit of {} trades is reached", orvyn_core::auth::js_number(ctx.num("maxTradesPerDay")))));
+                }
+                let venue = pick_venue(&token, &ctx.list("venues")).await?;
+                venue_used = venue.clone();
+                let slippage_bps = (ctx.num("maxSlippagePct") * 100.0).round() as i64;
+                let account = evm::parse_address(&ctx.agent.evm_address)?.to_string();
+                let plan_v = match venue.as_str() {
+                    "fourmeme" => mcp(&venue, "fourmeme_build_sell", json!({ "token": token, "amount": amount, "account": account, "slippage_bps": slippage_bps })).await?,
+                    "flap" => mcp(&venue, "flap_build_swap", json!({ "token": token, "side": "sell", "amount": amount, "account": account, "slippage_bps": slippage_bps })).await?,
+                    _ => mcp(&venue, &format!("{venue}_build_swap"), json!({ "token_in": token, "token_out": "BNB", "amount_in": amount, "account": account, "slippage_bps": slippage_bps })).await?,
+                };
+                let plan: Plan = serde_json::from_value(plan_v).map_err(|e| Error::internal(format!("bad plan: {e}")))?;
+                check_plan(&plan, &venue, &account, U256::ZERO)?;
+                if plan.simulation.as_ref().is_some_and(|s| s["status"] == "reverted") {
+                    return Err(Error::invalid("the trade fails in simulation"));
+                }
+                let before = evm::bnb_balance(&account).await?;
+                let hashes = execute(&ctx, &plan).await?;
+                let after = evm::bnb_balance(&account).await?;
+                // Net of gas: what the sale added to the wallet goes to the trading budget.
+                let gained = after.saturating_sub(before);
+                if gained > U256::ZERO {
+                    adjust_budget(&ctx.agent.id, "trader", I256::from_raw(gained)).await?;
+                }
+                Ok(json!({ "venue": venue, "txs": hashes, "received": plan.quote["tokenOut"], "min": plan.quote["minAmountOut"], "bnbCredited": alloy::primitives::utils::format_ether(gained) }))
+            }
+            .await;
+    match r {
+        Ok(result) => {
+            let _ = record_trade(&ctx.agent.id, "trader", &venue_used, &token, "sell", size, "TOKEN", None, None, rationale, &result, true).await;
+            let mut out = json!({ "ok": true });
+            for (k, val) in result.as_object().unwrap() {
+                out[k] = val.clone();
+            }
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = record_trade(&ctx.agent.id, "trader", "pancakeswap", &token, "sell", size, "TOKEN", None, None, rationale, &json!({ "error": e.message }), false).await;
+            Err(e)
+        }
+    }
+}
+
+// ---------- Stop-loss and take-profit ----------
+
+/// The agent's balance of a token: (base units, decimals).
+async fn held(agent: &str, token: &str) -> Result<(U256, u8)> {
+    let (raw, dec) = tokio::try_join!(evm::erc20_balance(token, agent), evm::token_decimals("bsc", token))?;
+    Ok((raw, dec))
+}
+
+/// Base units as whole units, rounded down to 6 places (what the trading tools take).
+fn whole(raw: U256, decimals: u8) -> String {
+    let scale = U256::from(10u64).pow(U256::from(decimals));
+    let micros = raw * U256::from(1_000_000u64) / scale;
+    let (int, frac) = (micros / U256::from(1_000_000u64), micros % U256::from(1_000_000u64));
+    let frac = format!("{:06}", frac.to::<u64>());
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+}
+
+/// BNB a sale would return, as the venue quotes it ("amountOut" as text or a number, or
+/// "receive": "0.12 BNB").
+fn bnb_out(q: &Value) -> Option<f64> {
+    q["amountOut"].as_f64().or_else(|| q["amountOut"].as_str().and_then(|n| n.trim().parse().ok())).or_else(|| q["receive"].as_str().and_then(|r| r.strip_suffix(" BNB")).and_then(|n| n.trim().parse().ok()))
+}
+
+/// What one token of the agent's holding is worth if sold now, in BNB: the quote for selling all
+/// of it, so a token's tax and the pool's depth are counted. None when it holds none or there's
+/// no quote.
+pub async fn spot_price(ctx: &Ctx, token: &str) -> Result<Option<f64>> {
+    let (raw, dec) = held(&ctx.agent.evm_address, token).await?;
+    let amount = whole(raw, dec);
+    let units: f64 = amount.parse().unwrap_or(0.0);
+    if units <= 0.0 {
+        return Ok(None);
+    }
+    let venue = pick_venue(token, &ctx.list("venues")).await?;
+    let args = if venue == "fourmeme" || venue == "flap" { json!({ "token": token, "side": "sell", "amount": amount }) } else { json!({ "token_in": token, "token_out": "BNB", "amount_in": amount }) };
+    let q = mcp(&venue, &format!("{venue}_quote"), args).await?;
+    Ok(bnb_out(&q).filter(|b| *b > 0.0).map(|b| b / units))
+}
+
+fn exit_limits(ctx: &Ctx) -> ExitLimits {
+    ExitLimits { stop_loss_pct: ctx.num("stopLossPct"), take_profit_pct: ctx.num("takeProfitPct") }
+}
+
+/// How exits price, check and sell a Trader holding.
+fn adapter(ctx: &Ctx) -> Arc<ExitAdapter> {
+    let (c1, c2, c3) = (ctx.clone(), ctx.clone(), ctx.clone());
+    Arc::new(ExitAdapter {
+        plugin_id: "trader",
+        unit: "BNB",
+        price: Arc::new(move |m| {
+            let c = c1.clone();
+            Box::pin(async move { spot_price(&c, &m).await })
+        }),
+        holds: Arc::new(move |m| {
+            let c = c2.clone();
+            // Less than the trading tools can sell (6 decimal places) is dust, not a holding.
+            Box::pin(async move {
+                let (raw, dec) = held(&c.agent.evm_address, &m).await?;
+                Ok(whole(raw, dec) != "0")
+            })
+        }),
+        sell: Arc::new(move |m, pct, why| {
+            let c = c3.clone();
+            Box::pin(async move {
+                let (raw, dec) = held(&c.agent.evm_address, &m).await?;
+                let amount = whole(raw * U256::from(pct.min(100)) / U256::from(100u64), dec);
+                if amount == "0" {
+                    return Ok((false, json!("nothing to sell")));
+                }
+                Ok(match sell_spot(&c, &m, &amount, &why, true).await {
+                    Ok(v) => (true, v),
+                    Err(e) => (false, json!(e.message)),
+                })
+            })
+        }),
+    })
+}
+
+/// After a buy: the creator's stop-loss (and take-profit), from the price the holding sells for now.
+async fn protect(ctx: &Ctx, token: &str) -> std::result::Result<Option<f64>, String> {
+    let l = exit_limits(ctx);
+    if l.stop_loss_pct <= 0.0 && l.take_profit_pct <= 0.0 {
+        return Ok(None);
+    }
+    let price = spot_price(ctx, token).await.map_err(|e| e.message)?.ok_or("no price for the holding yet")?;
+    auto_exits(&ctx.agent.id, "trader", token, price, "BNB", &l).await.map_err(|e| e.message)?;
+    Ok(Some(price))
+}
+
+/// Tokens bought whose stop couldn't be placed yet (kept in Trader's state).
+fn unprotected(state: &Value) -> Vec<String> {
+    state["unprotected"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+async fn set_unprotected(agent_id: &str, tokens: &[String]) -> Result<()> {
+    orvyn_core::capabilities::merge_state(agent_id, "trader", json!({ "unprotected": tokens })).await
+}
+
+fn exits_job(ctx: Ctx) -> JobFuture {
+    Box::pin(async move {
+        // First, protect what was bought but couldn't be protected straight away.
+        let waiting = unprotected(&ctx.state);
+        if !waiting.is_empty() {
+            let mut still = vec![];
+            for t in &waiting {
+                match held(&ctx.agent.evm_address, t).await {
+                    Ok((raw, dec)) if whole(raw, dec) == "0" => {}
+                    Ok(_) => {
+                        if let Err(e) = protect(&ctx, t).await {
+                            eprintln!("[exits] {}: {t}: {e}", ctx.agent.id);
+                            still.push(t.clone());
+                        }
+                    }
+                    Err(_) => still.push(t.clone()),
+                }
+            }
+            if still != waiting {
+                set_unprotected(&ctx.agent.id, &still).await?;
+            }
+        }
+        run_exits(&ctx.agent.id, &adapter(&ctx)).await
+    })
+}
+
 pub struct Trader(PluginMeta);
 
 pub fn trader() -> Arc<dyn Plugin> {
@@ -179,6 +365,9 @@ impl Plugin for Trader {
             list("venues", "Venues", Some("fourmeme, flap, pancakeswap, uniswap"), VENUES.to_vec(), 4, false),
             select("ownToken", "The agent's own token", None, "never", &[("never", "Never trade it"), ("buy-only", "May buy it back, never sell")]),
         ]
+        .into_iter()
+        .chain(exit_settings(15.0))
+        .collect()
     }
     fn fee_share(&self, c: &Settings) -> Option<f64> {
         c.get("feeSharePct").and_then(Value::as_f64)
@@ -195,9 +384,13 @@ impl Plugin for Trader {
             js(ctx.num("maxTradesPerDay")),
             js(ctx.num("maxSlippagePct")),
             ctx.list("venues").join(", ")
-        ))
+        ) + format!(" Exits: {}.", exit_mandate(&exit_limits(ctx))).as_str())
+    }
+    fn jobs(&self) -> Vec<PluginJob> {
+        vec![PluginJob { id: "exits", every: |_| 60.0, run: exits_job }]
     }
     fn read_tools(&self, ctx: &Ctx) -> ToolSet {
+        let (coverage, _) = exit_tools("spot", &ctx.agent.id, adapter(ctx), exit_limits(ctx), MARKET_HELP);
         let c1 = ctx.clone();
         let agent_id = ctx.agent.id.clone();
         vec![
@@ -244,13 +437,17 @@ impl Plugin for Trader {
                 async move { json_text(serde_json::to_value(recent_trades(&a, "trader", 10).await.map_err(fail)?).unwrap()) }
             }),
         ]
+        .into_iter()
+        .chain(coverage)
+        .collect()
     }
     fn has_actions(&self) -> bool {
         true
     }
     fn action_tools(&self, ctx: &Ctx) -> ToolSet {
         let (c1, c2) = (ctx.clone(), ctx.clone());
-        vec![
+        let (_, exits) = exit_tools("spot", &ctx.agent.id, adapter(ctx), exit_limits(ctx), MARKET_HELP);
+        let mut tools = vec![
             Tool::new(
                 "buy_token",
                 "Buy a BNB Chain token with BNB from the trading budget, at its current venue (curve or DEX). Within the per-buy and daily limits.",
@@ -309,7 +506,23 @@ impl Plugin for Trader {
                                     return Err(e);
                                 }
                             };
-                            Ok(json!({ "venue": venue, "txs": hashes, "got": plan.quote["tokenOut"], "min": plan.quote["minAmountOut"] }))
+                            let mut out = json!({ "venue": venue, "txs": hashes, "got": plan.quote["tokenOut"], "min": plan.quote["minAmountOut"] });
+                            if !own {
+                                match protect(&ctx, &token).await {
+                                    Ok(Some(_)) => out["exits"] = json!(exit_mandate(&exit_limits(&ctx))),
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        let mut waiting = unprotected(&ctx.state);
+                                        if !waiting.contains(&token.to_lowercase()) {
+                                            waiting.push(token.to_lowercase());
+                                        }
+                                        let _ = set_unprotected(&ctx.agent.id, &waiting).await;
+                                        out["exits"] = json!(format!("The stop-loss couldn't be placed yet ({e}). Orvyn tries again every minute."));
+                                        let _ = orvyn_core::db::log_agent(&ctx.agent.id, orvyn_core::db::AgentLogKind::Error, &format!("Bought {token}, but its stop-loss couldn't be placed: {e}")).await;
+                                    }
+                                }
+                            }
+                            Ok(out)
                         }
                         .await;
                         match r {
@@ -340,63 +553,16 @@ impl Plugin for Trader {
                 move |v| {
                     let ctx = c2.clone();
                     async move {
-                        let token = v["token"].as_str().unwrap_or("").to_string();
-                        let amount = v["amount"].as_str().unwrap_or("").to_string();
-                        let rationale = v["rationale"].as_str().unwrap_or("").to_string();
-                        let size: f64 = amount.parse().unwrap_or(f64::NAN);
-                        let mut venue_used = "pancakeswap".to_string();
-                        let r: Result<Value> = async {
-                            if !evm::is_address(&token) {
-                                return Err(Error::invalid("token must be an address"));
-                            }
-                            if ctx.agent.token_address.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&token)) {
-                                return Err(Error::forbidden("the agent never sells its own token"));
-                            }
-                            if trades_today(&ctx.agent.id).await? as f64 >= ctx.num("maxTradesPerDay") {
-                                return Err(Error::forbidden(format!("the daily limit of {} trades is reached", orvyn_core::auth::js_number(ctx.num("maxTradesPerDay")))));
-                            }
-                            let venue = pick_venue(&token, &ctx.list("venues")).await?;
-                            venue_used = venue.clone();
-                            let slippage_bps = (ctx.num("maxSlippagePct") * 100.0).round() as i64;
-                            let account = evm::parse_address(&ctx.agent.evm_address)?.to_string();
-                            let plan_v = match venue.as_str() {
-                                "fourmeme" => mcp(&venue, "fourmeme_build_sell", json!({ "token": token, "amount": amount, "account": account, "slippage_bps": slippage_bps })).await?,
-                                "flap" => mcp(&venue, "flap_build_swap", json!({ "token": token, "side": "sell", "amount": amount, "account": account, "slippage_bps": slippage_bps })).await?,
-                                _ => mcp(&venue, &format!("{venue}_build_swap"), json!({ "token_in": token, "token_out": "BNB", "amount_in": amount, "account": account, "slippage_bps": slippage_bps })).await?,
-                            };
-                            let plan: Plan = serde_json::from_value(plan_v).map_err(|e| Error::internal(format!("bad plan: {e}")))?;
-                            check_plan(&plan, &venue, &account, U256::ZERO)?;
-                            if plan.simulation.as_ref().is_some_and(|s| s["status"] == "reverted") {
-                                return Err(Error::invalid("the trade fails in simulation"));
-                            }
-                            let before = evm::bnb_balance(&account).await?;
-                            let hashes = execute(&ctx, &plan).await?;
-                            let after = evm::bnb_balance(&account).await?;
-                            // Net of gas: what the sale added to the wallet goes to the trading budget.
-                            let gained = after.saturating_sub(before);
-                            if gained > U256::ZERO {
-                                adjust_budget(&ctx.agent.id, "trader", I256::from_raw(gained)).await?;
-                            }
-                            Ok(json!({ "venue": venue, "txs": hashes, "received": plan.quote["tokenOut"], "min": plan.quote["minAmountOut"], "bnbCredited": alloy::primitives::utils::format_ether(gained) }))
-                        }
-                        .await;
-                        match r {
-                            Ok(result) => {
-                                let _ = record_trade(&ctx.agent.id, "trader", &venue_used, &token, "sell", size, "TOKEN", None, None, &rationale, &result, true).await;
-                                let mut out = json!({ "ok": true });
-                                for (k, val) in result.as_object().unwrap() {
-                                    out[k] = val.clone();
-                                }
-                                json_text(out)
-                            }
-                            Err(e) => {
-                                let _ = record_trade(&ctx.agent.id, "trader", "pancakeswap", &token, "sell", size, "TOKEN", None, None, &rationale, &json!({ "error": e.message }), false).await;
-                                Ok(Value::String(format!("Sell refused or failed: {}", e.message)))
-                            }
+                        let (token, amount, rationale) = (v["token"].as_str().unwrap_or("").to_string(), v["amount"].as_str().unwrap_or("").to_string(), v["rationale"].as_str().unwrap_or("").to_string());
+                        match sell_spot(&ctx, &token, &amount, &rationale, false).await {
+                            Ok(out) => json_text(out),
+                            Err(e) => Ok(Value::String(format!("Sell refused or failed: {}", e.message))),
                         }
                     }
                 },
             ),
-        ]
+        ];
+        tools.extend(exits);
+        tools
     }
 }

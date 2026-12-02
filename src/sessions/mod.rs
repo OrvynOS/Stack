@@ -7,6 +7,7 @@ pub mod autopilot;
 pub mod chat;
 pub mod hire_session;
 pub mod mail_session;
+pub mod social_session;
 
 use std::collections::HashMap;
 use std::net::IpAddr;

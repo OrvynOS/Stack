@@ -1,9 +1,5 @@
-//! NOT IN USE: nothing places or checks these yet (Trader has no stop-loss setting and no job runs
-//! `run_exits`), so no spot holding is protected by them. Don't tell anyone otherwise until it's
-//! wired in and tested. Only listing and cancelling old ones is used.
-//!
 //! Stop-loss and take-profit exits for spot holdings on BNB Chain. DEXes have no native trigger
-//! orders, so Orvyn watches prices and sells through the plugin's own sell path when an exit
+//! orders, so Orvyn watches prices and sells through Trader's own sell path when an exit
 //! triggers. The creator's `stopLossPct` is a hard limit: every buy gets an automatic stop at most
 //! that far below the entry; the agent can tighten it but never loosen or remove it.
 
@@ -23,7 +19,7 @@ use orvyn_core::error::{Error, Result};
 
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
-/// How a plugin prices, checks and sells a market for its exits.
+/// How a capability prices, checks and sells a market for its exits.
 pub struct ExitAdapter {
     pub plugin_id: &'static str,
     /// "BNB" | "USD".
@@ -156,7 +152,7 @@ pub async fn cancel_exit(agent_id: &str, id: i32, by: &str, limits: Option<&Exit
     Ok(order)
 }
 
-/// Check every open exit of one plugin and sell the ones that triggered.
+/// Check every open exit of one capability and sell the ones that triggered.
 pub async fn run_exits(agent_id: &str, adapter: &ExitAdapter) -> Result<()> {
     let open = open_exits(agent_id, Some(adapter.plugin_id)).await?;
     let mut prices: HashMap<String, Option<f64>> = HashMap::new();
@@ -228,7 +224,7 @@ pub async fn run_exits(agent_id: &str, adapter: &ExitAdapter) -> Result<()> {
     Ok(())
 }
 
-/// Creator settings every spot trading plugin shares.
+/// Creator settings every spot trading capability shares.
 pub fn exit_settings(default_stop_pct: f64) -> Vec<SettingField> {
     vec![
         number("stopLossPct", "Stop-loss on every buy", Some("Sell a holding once it falls this far below the entry. The agent can tighten it, never loosen or remove it. 0 = off."), default_stop_pct, 0.0, 95.0, Some(1.0), Some("%")),
@@ -242,7 +238,7 @@ pub fn exit_mandate(l: &ExitLimits) -> String {
     format!("{stop}{tp}")
 }
 
-/// Tools for a plugin's exits: holder chat gets coverage only (trigger prices are private);
+/// Tools for a capability's exits: holder chat gets coverage only (trigger prices are private);
 /// autopilot gets the levels, set and cancel.
 pub fn exit_tools(prefix: &str, agent_id: &str, adapter: Arc<ExitAdapter>, limits: ExitLimits, market_help: &str) -> (ToolSet, ToolSet) {
     let aid = agent_id.to_string();

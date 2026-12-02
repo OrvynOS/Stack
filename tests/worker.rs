@@ -10,7 +10,10 @@ fn plugin_task_names_match() {
     orvyn_stack::install();
     let want: Vec<String> = serde_json::from_str(include_str!("vectors/plugin-tasks.json")).unwrap();
     let got: Vec<String> = orvyn_core::capabilities::plugin_tasks().into_iter().map(|(t, _, _)| t).collect();
-    assert_eq!(got, want);
+    // Added since, named here: Trader's stop-loss and take-profit check, and Orvyn Social's answers (2026-12-02).
+    let added = ["plugin:trader:exits", "plugin:social:replies"];
+    assert_eq!(got.iter().filter(|t| !want.contains(t)).map(String::as_str).collect::<Vec<_>>(), added);
+    assert_eq!(got.iter().filter(|t| want.contains(t)).cloned().collect::<Vec<_>>(), want);
 }
 
 #[tokio::test]

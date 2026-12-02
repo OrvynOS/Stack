@@ -1,6 +1,6 @@
 [package]
 name = "orvyn-stack"
-version = "1.0.0"
+version = "1.1.0"
 description = "The Orvyn agent stack: every agent's capabilities, and the chat, Copilot, mail and job sessions that use them. Versioned and released on its own."
 edition = "2024"
 license = "MIT"
@@ -8,8 +8,8 @@ repository = "https://github.com/OrvynOS/Stack"
 publish = false
 
 [dependencies]
-orvyn-core = { git = "https://github.com/OrvynOS/Core", tag = "v0.17.0" }
-orvyn-mcp = { git = "https://github.com/OrvynOS/Core", tag = "v0.17.0" }
+orvyn-core = { git = "https://github.com/OrvynOS/Core", tag = "v0.18.0" }
+orvyn-mcp = { git = "https://github.com/OrvynOS/Core", tag = "v0.18.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
@@ -27,6 +27,7 @@ alloy = { version = "2", default-features = false, features = ["std", "providers
 postgresql_embedded = { version = "0.22", features = ["tokio"] }
 axum = "0.8"
 sha2 = "0.10"
+alloy = { version = "2", default-features = false, features = ["signers", "signer-local"] }
 rand = "0.9"
 base64 = "0.22"
 
