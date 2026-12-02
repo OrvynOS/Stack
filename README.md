@@ -35,7 +35,7 @@ wallet policy, the database and each agent's saved choices, so nothing here can 
 when they start:
 
 ```toml
-orvyn-stack = { git = "https://github.com/OrvynOS/Stack", tag = "v1.3.0" }
+orvyn-stack = { git = "https://github.com/OrvynOS/Stack", tag = "v1.4.0" }
 ```
 
 ## What a release can't do

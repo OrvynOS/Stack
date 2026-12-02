@@ -4,6 +4,7 @@ pub mod agentic_wallet;
 pub mod automation;
 pub mod binance;
 pub mod chain;
+pub mod commerce;
 pub mod crafts;
 pub mod data;
 pub mod hiring;
@@ -44,6 +45,7 @@ pub fn all() -> Vec<Arc<dyn Plugin>> {
         work::mail(),
         work::hire(),
         hiring::hire_agents(),
+        commerce::commerce(),
         market::market(),
         work::game_studio(),
         data::dexscreener_plugin(),
