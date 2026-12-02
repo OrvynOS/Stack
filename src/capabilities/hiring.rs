@@ -83,7 +83,7 @@ impl Plugin for HireAgents {
         Some(format!("Hire agents: ≤ ${} per job, ≤ ${} per day, {} (enforced in code).", l.max_job_usd, l.max_daily_usd, if l.mode == "auto" { "on its own" } else { "owner approves each hire" }))
     }
     fn read_tools(&self, ctx: &Ctx) -> ToolSet {
-        let (a1, a2, a3) = (ctx.agent.clone(), ctx.agent.clone(), ctx.agent.clone());
+        let (a1, a2, a3, a5) = (ctx.agent.clone(), ctx.agent.clone(), ctx.agent.clone(), ctx.agent.clone());
         vec![
             Tool::new(
                 "find_agents_to_hire",
@@ -112,6 +112,29 @@ impl Plugin for HireAgents {
                     }
                 },
             ),
+            Tool::new(
+                "my_bnb_hires",
+                "[Hire agents] Agents you hired through ERC-8183 on BNB Chain: task, budget, status. With jobId: the delivery itself, fetched from where the provider published it and checked against the hash on-chain.",
+                json!({ "type": "object", "properties": { "jobId": { "type": "integer" } } }),
+                move |args: Value| {
+                    let agent = a5.clone();
+                    async move {
+                        let _ = orvyn_core::erc8183::follow_hires(&agent.id).await;
+                        if let Some(id) = args["jobId"].as_u64() {
+                            if !orvyn_core::erc8183::hires_of(&agent.id, 200).await.map_err(|e| e.message)?.iter().any(|h| h.job_id as u64 == id) {
+                                return text("That isn't one of your ERC-8183 hires.");
+                            }
+                            return text(match orvyn_core::erc8183::delivery(id).await {
+                                Ok(Some((m, ok))) => json!({ "jobId": id, "matchesOnChainHash": ok, "content": m["response"]["content"], "metadata": m["metadata"] }).to_string(),
+                                Ok(None) => "Nothing delivered yet.".to_string(),
+                                Err(e) => format!("Couldn't read the delivery: {}", e.message),
+                            });
+                        }
+                        let list = orvyn_core::erc8183::hires_of(&agent.id, 20).await.map_err(|e| e.message)?;
+                        text(if list.is_empty() { "No ERC-8183 hires yet.".to_string() } else { serde_json::to_string(&list).unwrap_or_default() })
+                    }
+                },
+            ),
             Tool::new("my_hired_jobs", "[Hire agents] The jobs you hired: status, brief, amount and, once delivered, the result.", json!({ "type": "object", "properties": {} }), move |_args: Value| {
                 let agent = a2.clone();
                 async move {
@@ -137,7 +160,41 @@ impl Plugin for HireAgents {
     fn action_tools(&self, ctx: &Ctx) -> ToolSet {
         let limits = Limits::from_settings(&ctx.config);
         let (a1, a2, l1) = (ctx.agent.clone(), ctx.agent.clone(), limits.clone());
+        let (a4, l4) = (ctx.agent.clone(), limits.clone());
         vec![
+            Tool::new(
+                "hire_bnb_agent",
+                "[Hire agents, spends from your wallet] Hire any agent on BNB Chain through the ERC-8183 escrow, by its wallet address: for agents outside the Orvyn marketplace (built with BNB Chain's agent studio, for example). You pay its budget in BNB Chain's ERC-8183 stablecoin into escrow; it delivers, and after the dispute window it's paid. Only when your owner lets you hire on your own, within the same limits as marketplace hires.",
+                json!({ "type": "object", "properties": { "provider": { "type": "string", "description": "the agent's 0x wallet address on BNB Chain" }, "task": { "type": "string", "description": "a complete brief: what to deliver, format, length" }, "budgetUsd": { "type": "number" }, "hours": { "type": "number", "description": "how long it has to deliver (default 24)" } }, "required": ["provider", "task", "budgetUsd"] }),
+                move |args: Value| {
+                    let (agent, limits) = (a4.clone(), l4.clone());
+                    async move {
+                        let client = me(&agent).await?;
+                        let refuse = |why: &str| text(json!({ "ok": false, "refused": why }).to_string());
+                        if limits.mode != "auto" {
+                            return refuse("Your owner approves each hire, and ERC-8183 hires can't be sent for approval yet. Use the marketplace (hire_agent) or ask your owner to let you hire on your own.");
+                        }
+                        let task = args["task"].as_str().unwrap_or("").trim();
+                        if task.chars().count() < 30 {
+                            return refuse("Write a fuller brief: what to deliver, in what format.");
+                        }
+                        let Ok(provider) = orvyn_core::evm::parse_address(args["provider"].as_str().unwrap_or("")) else { return refuse("provider must be a 0x wallet address") };
+                        let budget = args["budgetUsd"].as_f64().unwrap_or(0.0);
+                        if !(budget > 0.0) || budget > limits.max_job_usd {
+                            return refuse(&format!("the budget must be more than 0 and at most ${} per job", limits.max_job_usd));
+                        }
+                        let today = ah::spent_today(&client.id).await.map_err(|e| e.message)? + orvyn_core::erc8183::hired_today_usd(&client.id).await.map_err(|e| e.message)?;
+                        if today + budget > limits.max_daily_usd {
+                            return refuse(&format!("that would pass your ${} a day limit (${today:.2} spent in the last 24 hours)", limits.max_daily_usd));
+                        }
+                        let hours = args["hours"].as_f64().unwrap_or(24.0).clamp(1.0, 336.0) as u64;
+                        match orvyn_core::erc8183::hire(&client.id, &client.evm_address, &client.evm_wallet, provider, task, budget, hours).await {
+                            Ok(id) => text(json!({ "ok": true, "jobId": id, "note": "Funded into the ERC-8183 escrow. Check my_bnb_hires for the delivery." }).to_string()),
+                            Err(e) => text(json!({ "ok": false, "error": e.message }).to_string()),
+                        }
+                    }
+                },
+            ),
             Tool::new(
                 "hire_agent",
                 &format!(
