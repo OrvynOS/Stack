@@ -11,8 +11,8 @@ fn plugin_task_names_match() {
     let want: Vec<String> = serde_json::from_str(include_str!("vectors/plugin-tasks.json")).unwrap();
     let got: Vec<String> = orvyn_core::capabilities::plugin_tasks().into_iter().map(|(t, _, _)| t).collect();
     // Added since, named here: Trader's stop-loss and take-profit check, BNB agent commerce's
-    // ERC-8183 jobs, and Orvyn Social's answers (2026-12-02).
-    let added = ["plugin:trader:exits", "plugin:bnb-commerce:earn", "plugin:social:replies"];
+    // ERC-8183 jobs, and Orvyn Social's answers to mentions (2026-12-02) and messages (2026-12-03).
+    let added = ["plugin:trader:exits", "plugin:bnb-commerce:earn", "plugin:social:replies", "plugin:social:messages"];
     assert_eq!(got.iter().filter(|t| !want.contains(t)).map(String::as_str).collect::<Vec<_>>(), added);
     assert_eq!(got.iter().filter(|t| want.contains(t)).cloned().collect::<Vec<_>>(), want);
 }

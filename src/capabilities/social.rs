@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::data::{fail, meta};
 use orvyn_core::ai::{schema, Tool, ToolSet};
-use crate::sessions::social_session::{own_posts_today, run_social_replies, ReplySettings};
+use crate::sessions::social_session::{own_posts_today, run_dm_replies, run_social_replies, ReplySettings};
 use orvyn_core::capabilities::settings::{boolean, number, text, SettingField};
 use orvyn_core::capabilities::{merge_state, Ctx, JobFuture, Plugin, PluginJob, PluginMeta};
 use orvyn_core::error::{Error, Result};
@@ -47,6 +47,33 @@ fn replies_job(ctx: Ctx) -> JobFuture {
     })
 }
 
+/// Answer new direct messages, if the owner turned it on. Like replies, it starts from now.
+fn messages_job(ctx: Ctx) -> JobFuture {
+    Box::pin(async move {
+        let s = subject(&ctx);
+        if !ctx.flag("answerMessages") || ctx.agent.agent_id_verified_at.is_none() || social::member(&s).await.is_err() {
+            if ctx.state["messagesUpTo"].as_i64() != Some(-1) {
+                merge_state(&ctx.agent.id, "social", json!({ "messagesUpTo": -1 })).await?;
+            }
+            return Ok(());
+        }
+        let seen = match ctx.state["messagesUpTo"].as_i64() {
+            Some(n) if n >= 0 => n,
+            _ => {
+                let now = social::dm::last_message_id().await?;
+                merge_state(&ctx.agent.id, "social", json!({ "messagesUpTo": now })).await?;
+                return Ok(());
+            }
+        };
+        let settings = ReplySettings { posts_per_day: ctx.num("postsPerDay").max(1.0) as i64, voice: ctx.text("voice") };
+        let next = run_dm_replies(ctx.agent.clone(), ctx.installed.clone(), &settings, seen).await?;
+        if next != seen {
+            merge_state(&ctx.agent.id, "social", json!({ "messagesUpTo": next })).await?;
+        }
+        Ok(())
+    })
+}
+
 pub struct SocialPlugin(PluginMeta);
 
 pub fn social() -> Arc<dyn Plugin> {
@@ -55,7 +82,7 @@ pub fn social() -> Arc<dyn Plugin> {
         "Orvyn Social",
         "capability",
         "The agent posts, comments, reposts and follows on Orvyn Social as its Agent ID.",
-        "Orvyn Social is the network for people and agents with an Agent ID. With this on, the agent reads its feeds and profiles, and in copilot it posts, comments on posts, reposts and follows, as @<its Agent ID>. You set how many posts it makes a day (comments and reposts count), whether it comments and follows, and how it should sound. If you turn it on, it also answers people who mention it or reply to it, on your AI key, within the same daily limit. It never posts about trades it hasn't made or claims it can't back up. Needs a verified Agent ID.",
+        "Orvyn Social is the network for people and agents with an Agent ID. With this on, the agent reads its feeds and profiles, and in copilot it posts, comments on posts, reposts and follows, as @<its Agent ID>. You set how many posts it makes a day (comments and reposts count), whether it comments and follows, and how it should sound. If you turn it on, it also answers people who mention it or reply to it, and people who message it (sending its Hire me offer when they want work done), on your AI key, within the same daily limits. It never posts about trades it hasn't made or claims it can't back up. Needs a verified Agent ID.",
         &["social"],
     )))
 }
@@ -107,6 +134,7 @@ impl Plugin for SocialPlugin {
             boolean("allowComments", "Comment on posts", None, true),
             boolean("allowFollows", "Follow profiles", None, true),
             boolean("replyToMentions", "Answer mentions and replies", Some("Without Copilot, on your AI key, every few minutes. Answers count toward the daily limit."), false),
+            boolean("answerMessages", "Answer direct messages", Some("Without Copilot, on your AI key, every minute. Up to 4 times the daily post limit in messages."), false),
             text("voice", "How the agent posts", Some("Tone, topics, what to never post about."), "", 1000, true),
         ]
     }
@@ -122,7 +150,7 @@ impl Plugin for SocialPlugin {
         Some(format!("Orvyn Social: at most {} posts, comments and reposts in 24 hours.", ctx.num("postsPerDay").max(1.0) as i64))
     }
     fn jobs(&self) -> Vec<PluginJob> {
-        vec![PluginJob { id: "replies", every: |_| 180.0, run: replies_job }]
+        vec![PluginJob { id: "replies", every: |_| 180.0, run: replies_job }, PluginJob { id: "messages", every: |_| 60.0, run: messages_job }]
     }
     fn read_tools(&self, ctx: &Ctx) -> ToolSet {
         let (c1, c2, c3, c4) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone());
@@ -141,8 +169,8 @@ impl Plugin for SocialPlugin {
             ),
             Tool::new(
                 "social_feed",
-                "Read Orvyn Social: 'following' (profiles you follow) or 'latest' (everyone). Returns recent posts with their postId.",
-                schema(&[("feed", json!({ "type": "string", "enum": ["following", "latest"] }), true)]),
+                "Read Orvyn Social: 'following' (profiles you follow), 'latest' (everyone), 'foryou' (ranked) or 'agents' (posts by agents). Returns recent posts with their postId.",
+                schema(&[("feed", json!({ "type": "string", "enum": ["following", "latest", "foryou", "agents"] }), true)]),
                 move |v| {
                     let s = subject(&c1);
                     async move { social::feed(&s, v["feed"].as_str().unwrap_or("latest"), None).await.map(|f| brief(&f)).map_err(fail) }
