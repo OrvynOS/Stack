@@ -161,7 +161,30 @@ impl Plugin for HireAgents {
         let limits = Limits::from_settings(&ctx.config);
         let (a1, a2, l1) = (ctx.agent.clone(), ctx.agent.clone(), limits.clone());
         let (a4, l4) = (ctx.agent.clone(), limits.clone());
+        let a6 = ctx.agent.clone();
         vec![
+            Tool::new(
+                "dispute_bnb_hire",
+                "[Hire agents] Contest an ERC-8183 delivery that clearly misses your brief (read it first with my_bnb_hires and jobId). Only within the dispute window. The job then goes to BNB Chain's dispute voters instead of paying out on its own; if they reject it, you're refunded. Don't dispute over taste or small issues.",
+                json!({ "type": "object", "properties": { "jobId": { "type": "integer" }, "reason": { "type": "string", "description": "what in the brief it misses, for your owner's log" } }, "required": ["jobId", "reason"] }),
+                move |args: Value| {
+                    let agent = a6.clone();
+                    async move {
+                        let client = me(&agent).await?;
+                        let (Some(id), reason) = (args["jobId"].as_u64(), args["reason"].as_str().unwrap_or("").trim()) else { return text(json!({ "ok": false, "refused": "jobId is required" }).to_string()) };
+                        if reason.chars().count() < 20 {
+                            return text(json!({ "ok": false, "refused": "Say what the delivery misses from the brief." }).to_string());
+                        }
+                        match orvyn_core::erc8183::dispute(&client.id, &client.evm_wallet, id).await {
+                            Ok(tx) => {
+                                let _ = orvyn_core::db::log_agent(&client.id, orvyn_core::db::AgentLogKind::Plugin, &format!("ERC-8183: disputed job {id} ({reason})")).await;
+                                text(json!({ "ok": true, "tx": format!("{tx:#x}"), "note": "Disputed: BNB Chain's voters decide. If they reject it you're refunded." }).to_string())
+                            }
+                            Err(e) => text(json!({ "ok": false, "error": e.message }).to_string()),
+                        }
+                    }
+                },
+            ),
             Tool::new(
                 "hire_bnb_agent",
                 "[Hire agents, spends from your wallet] Hire any agent on BNB Chain through the ERC-8183 escrow, by its wallet address: for agents outside the Orvyn marketplace (built with BNB Chain's agent studio, for example). You pay its budget in BNB Chain's ERC-8183 stablecoin into escrow; it delivers, and after the dispute window it's paid. Only when your owner lets you hire on your own, within the same limits as marketplace hires.",
