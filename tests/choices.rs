@@ -250,7 +250,8 @@ fn settings_limits_and_permissions_are_unchanged() {
     support::test_env(&[]);
     orvyn_stack::install();
     // Trader's stop-loss and take-profit (2026-12-02).
-    const SETTINGS_ADDED: &[(&str, &[&str])] = &[("trader", &["stopLossPct", "takeProfitPct"])];
+    // Perps copying listed traders on Social (2026-12-04).
+    const SETTINGS_ADDED: &[(&str, &[&str])] = &[("trader", &["stopLossPct", "takeProfitPct"]), ("aster", &["copyTraders"])];
     // Orvyn Social ("social") is newer than the frozen list; its settings are checked in social.rs.
     const ADDED: &[&str] = &["binance", "binance-wallet", "hire-agents", "bnb-commerce", "market", "social", "craft-threejs", "craft-motion", "craft-interface", "craft-blender", "craft-manim", "craft-diagrams", "craft-video"];
     let want: Vec<Value> = serde_json::from_str(include_str!("vectors/catalog.json")).unwrap();

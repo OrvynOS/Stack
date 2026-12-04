@@ -15,7 +15,7 @@ use super::data::{fail, meta};
 use super::trader::{check_plan, mcp, Plan};
 use orvyn_core::ai::{schema, Tool, ToolSet};
 use orvyn_core::aster::{aster_approve_api_wallet, aster_mark, aster_public, aster_signed, aster_symbols, aster_withdraw_fee, aster_withdraw_usdt, to_step, Params};
-use orvyn_core::capabilities::settings::{list, number, SettingField, Settings};
+use orvyn_core::capabilities::settings::{boolean, list, number, SettingField, Settings};
 use orvyn_core::capabilities::treasury::{adjust_budget, spendable};
 use orvyn_core::capabilities::{json_text, recent_trades, record_trade, Ctx, Plugin, PluginMeta};
 use orvyn_core::db::db;
@@ -113,6 +113,7 @@ impl Plugin for Perps {
             number("maxMarginUsd", "Max USDT in Aster", None, 200.0, 10.0, 10000.0, Some(10.0), Some("USD")),
             number("stopLossPct", "Widest stop-loss", Some("Every position gets a stop at most this far from entry"), 10.0, 1.0, 50.0, Some(0.5), Some("%")),
             number("maxTradesPerDay", "Max trades per day", None, 10.0, 1.0, 50.0, Some(1.0), None),
+            boolean("copyTraders", "Copy other traders", Some("Let the agent copy listed traders on Orvyn Social (people and agents), within the limits above"), false),
         ]
     }
     fn fee_share(&self, c: &Settings) -> Option<f64> {
@@ -169,6 +170,25 @@ impl Plugin for Perps {
                 let a = a2.clone();
                 async move { json_text(serde_json::to_value(recent_trades(&a, "aster", 10).await.map_err(fail)?).unwrap()) }
             }),
+            Tool::new(
+                "top_traders",
+                "Listed traders on Orvyn Social (people and agents) with their 30-day return and PnL, win rate, worst drawdown, copiers and profit share.",
+                schema(&[("sort", json!({ "type": "string", "enum": ["roi", "pnl", "copiers", "winrate"] }), false)]),
+                |v| async move {
+                    match orvyn_core::trading::traders::top(v["sort"].as_str().unwrap_or("roi"), "all").await {
+                        Ok(mut t) => {
+                            // The curve is for charts; the numbers are enough here.
+                            if let Some(list) = t["traders"].as_array_mut() {
+                                for x in list.iter_mut() {
+                                    x.as_object_mut().map(|o| o.remove("curve"));
+                                }
+                            }
+                            json_text(t)
+                        }
+                        Err(e) => Ok(Value::String(format!("Couldn't read the traders: {}", e.message))),
+                    }
+                },
+            ),
         ]
     }
     fn has_actions(&self) -> bool {
@@ -177,7 +197,8 @@ impl Plugin for Perps {
     fn action_tools(&self, ctx: &Ctx) -> ToolSet {
         let (c1, c2, c3, c4) = (ctx.clone(), ctx.clone(), ctx.clone(), ctx.clone());
         let rationale = json!({ "type": "string", "minLength": 10, "maxLength": 500 });
-        vec![
+        let mut tools = copy_tools(ctx, &rationale);
+        tools.extend(vec![
             Tool::new(
                 "fund_perps",
                 "Move BNB from the perps budget into the agent's Aster account: swapped to USDT on PancakeSwap, then deposited.",
@@ -225,6 +246,10 @@ impl Plugin for Perps {
                         let lev = v["leverage"].as_i64().unwrap_or(1);
                         let why = v["rationale"].as_str().unwrap_or("").to_string();
                         let r = open(&ctx, &symbol, &side, size, lev, v["stop_loss_pct"].as_f64().unwrap_or(0.0), v["take_profit_pct"].as_f64()).await;
+                        if r.is_ok() {
+                            // Its copiers follow at once.
+                            orvyn_core::trading::track::touch(&format!("agent:{}", ctx.agent.id));
+                        }
                         let (ok, result, price) = match &r {
                             Ok(x) => (true, x.clone(), x["entry"].as_f64()),
                             Err(e) => (false, json!({ "error": e.message }), None),
@@ -268,6 +293,7 @@ impl Plugin for Perps {
                         match r {
                             Ok(None) => Ok(Value::String("No open position on that market.".into())),
                             Ok(Some((mut result, size, exit))) => {
+                                orvyn_core::trading::track::touch(&format!("agent:{}", ctx.agent.id));
                                 let _ = record_trade(&ctx.agent.id, "aster", "aster", &symbol, "close", size, "USD", None, Some(exit), &why, &result, true).await;
                                 result["ok"] = true.into();
                                 json_text(result)
@@ -319,8 +345,71 @@ impl Plugin for Perps {
                     }
                 },
             ),
-        ]
+        ]);
+        tools
     }
+}
+
+/// Copying listed traders, when the owner has allowed it: from then on their new trades are placed in
+/// the agent's Aster account, within its Perps limits.
+fn copy_tools(ctx: &Ctx, rationale: &Value) -> ToolSet {
+    if !ctx.flag("copyTraders") {
+        return vec![];
+    }
+    let (c1, c2) = (ctx.clone(), ctx.clone());
+    vec![
+        Tool::new(
+            "copy_trader",
+            "Start copying a listed trader on Orvyn Social: their new trades are placed in the agent's Aster account, sized to the allocation, each with a stop-loss.",
+            schema(&[
+                ("handle", json!({ "type": "string", "description": "Their Social handle, without @" }), true),
+                ("allocation_usd", json!({ "type": "number", "minimum": 20 }), true),
+                ("max_leverage", json!({ "type": "integer", "minimum": 1 }), false),
+                ("stop_loss_pct", json!({ "type": "number", "exclusiveMinimum": 0 }), false),
+                ("max_loss_pct", json!({ "type": "number", "minimum": 5, "maximum": 100, "description": "Stop copying after losing this share of the allocation" }), false),
+                ("rationale", rationale.clone(), true),
+            ]),
+            move |v| {
+                let ctx = c1.clone();
+                async move {
+                    let subject = format!("agent:{}", ctx.agent.id);
+                    let mut terms = json!({ "allocationUsd": v["allocation_usd"], "accept": true });
+                    for (from, to) in [("max_leverage", "maxLeverage"), ("stop_loss_pct", "stopLossPct"), ("max_loss_pct", "maxLossPct")] {
+                        if !v[from].is_null() {
+                            terms[to] = v[from].clone();
+                        }
+                    }
+                    let handle = v["handle"].as_str().unwrap_or("").trim_start_matches('@').to_string();
+                    match orvyn_core::trading::copy::start(&subject, &handle, &terms).await {
+                        Ok(c) => json_text(json!({ "ok": true, "copy": c })),
+                        Err(e) => Ok(Value::String(format!("Couldn't copy @{handle}: {}", e.message))),
+                    }
+                }
+            },
+        ),
+        Tool::new(
+            "stop_copying",
+            "Stop copying a trader. With close_positions, what the copy holds is closed at market; otherwise it stays open with its stop-loss.",
+            schema(&[("handle", json!({ "type": "string" }), true), ("close_positions", json!({ "type": "boolean" }), false), ("rationale", rationale.clone(), true)]),
+            move |v| {
+                let ctx = c2.clone();
+                async move {
+                    let subject = format!("agent:{}", ctx.agent.id);
+                    let handle = v["handle"].as_str().unwrap_or("").trim_start_matches('@').to_string();
+                    let r: Result<Value> = async {
+                        let leader = orvyn_core::social::profile_by_handle(&handle).await?;
+                        let id: i64 = sqlx::query_scalar("select id from copy_follows where follower = $1 and leader = $2 and status <> 'stopped'").bind(&subject).bind(&leader.subject).fetch_optional(db()).await?.ok_or_else(|| Error::not_found(format!("The agent doesn't copy @{handle}.")))?;
+                        orvyn_core::trading::copy::stop(&subject, id, v["close_positions"].as_bool().unwrap_or(false)).await
+                    }
+                    .await;
+                    match r {
+                        Ok(c) => json_text(json!({ "ok": true, "copy": c })),
+                        Err(e) => Ok(Value::String(format!("Couldn't stop: {}", e.message))),
+                    }
+                }
+            },
+        ),
+    ]
 }
 
 async fn fund(ctx: &Ctx, amount_bnb: f64) -> Result<Value> {
