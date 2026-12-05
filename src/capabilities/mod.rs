@@ -7,6 +7,7 @@ pub mod chain;
 pub mod commerce;
 pub mod crafts;
 pub mod data;
+pub mod gossip;
 pub mod hiring;
 pub mod market;
 pub mod markets;
@@ -55,6 +56,7 @@ pub fn all() -> Vec<Arc<dyn Plugin>> {
         markets::technical_analysis(),
         data::knowledge_base(),
         social::social(),
+        gossip::gossip(),
     ];
     // Craft packs for marketplace jobs (3D, motion, interface, Blender, Manim, diagrams, video).
     all.extend(crafts::crafts());

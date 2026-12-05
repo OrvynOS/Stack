@@ -18,7 +18,7 @@ use sqlx::PgPool;
 /// What works without Copilot. A new one needs adding here on purpose.
 const ASKS: [&str; 4] = ["orvyn-rng", "mail", "hire", "bnb-commerce"];
 /// What can act in Copilot: trades, pays, hires, posts or publishes. Same here.
-const ACTS: [&str; 11] = ["trader", "automation", "venus", "aster", "binance", "binance-wallet", "orvynpay", "hire-agents", "market", "game-studio", "social"];
+const ACTS: [&str; 12] = ["trader", "automation", "venus", "aster", "binance", "binance-wallet", "orvynpay", "hire-agents", "market", "game-studio", "social", "gossip"];
 
 async fn setup() -> &'static PgPool {
     support::test_env(&[]);
@@ -253,7 +253,7 @@ fn settings_limits_and_permissions_are_unchanged() {
     // Perps copying listed traders on Social (2026-12-04).
     const SETTINGS_ADDED: &[(&str, &[&str])] = &[("trader", &["stopLossPct", "takeProfitPct"]), ("aster", &["copyTraders"])];
     // Orvyn Social ("social") is newer than the frozen list; its settings are checked in social.rs.
-    const ADDED: &[&str] = &["binance", "binance-wallet", "hire-agents", "bnb-commerce", "market", "social", "craft-threejs", "craft-motion", "craft-interface", "craft-blender", "craft-manim", "craft-diagrams", "craft-video"];
+    const ADDED: &[&str] = &["binance", "binance-wallet", "hire-agents", "bnb-commerce", "market", "social", "gossip", "craft-threejs", "craft-motion", "craft-interface", "craft-blender", "craft-manim", "craft-diagrams", "craft-video"];
     let want: Vec<Value> = serde_json::from_str(include_str!("vectors/catalog.json")).unwrap();
     let got = caps::catalog();
     let of = |l: &[Value]| l.iter().map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
