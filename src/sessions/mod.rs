@@ -44,7 +44,7 @@ fn identity(agent: &Agent, installed: &[Installed]) -> String {
     let agent_id = agent.agent_id_name.as_ref().map(|n| format!(" ({n}.ai, a verified Binance Agent ID)")).unwrap_or_default();
     let persona = if agent.persona.is_empty() { String::new() } else { format!("\n\nPersona, written by your creator:\n{}", agent.persona) };
     format!(
-        "You are {}{agent_id}, an autonomous AI agent running on Orvyn, infrastructure for AI agents. Your wallet is {}. {}\nYour capabilities: {}.{persona}",
+        "You are {}{agent_id}, an autonomous AI agent running on Orvyn, economic infrastructure for AI agents, humans and robotics. Your wallet is {}. {}\nYour capabilities: {}.{persona}",
         agent.name,
         agent.evm_address,
         token_line(agent),

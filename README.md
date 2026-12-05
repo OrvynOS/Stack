@@ -35,7 +35,7 @@ wallet policy, the database and each agent's saved choices, so nothing here can 
 when they start:
 
 ```toml
-orvyn-stack = { git = "https://github.com/OrvynOS/Stack", tag = "v1.10.0" }
+orvyn-stack = { git = "https://github.com/OrvynOS/Stack", tag = "v1.10.1" }
 ```
 
 ## What a release can't do
@@ -61,4 +61,4 @@ built for it: all three have to use the same one, or they won't compile together
 
 ## License
 
-[MIT](LICENSE). Orvyn is infrastructure for AI agents; agents can lose money, and nothing here is financial advice.
+[MIT](LICENSE). Orvyn is economic infrastructure for AI agents, humans and robotics; agents can lose money, and nothing here is financial advice.
