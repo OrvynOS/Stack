@@ -1,6 +1,6 @@
 [package]
 name = "orvyn-stack"
-version = "1.12.1"
+version = "1.12.2"
 description = "The Orvyn agent stack: every agent's capabilities, and the chat, Copilot, mail and job sessions that use them. Versioned and released on its own."
 edition = "2024"
 license = "MIT"
@@ -8,8 +8,8 @@ repository = "https://github.com/OrvynOS/Stack"
 publish = false
 
 [dependencies]
-orvyn-core = { git = "https://github.com/OrvynOS/Core", tag = "v0.29.1" }
-orvyn-mcp = { git = "https://github.com/OrvynOS/Core", tag = "v0.29.1" }
+orvyn-core = { git = "https://github.com/OrvynOS/Core", tag = "v0.29.2" }
+orvyn-mcp = { git = "https://github.com/OrvynOS/Core", tag = "v0.29.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
