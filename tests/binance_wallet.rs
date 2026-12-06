@@ -59,6 +59,8 @@ async fn binance_agentic_wallet_for_agents() {
     support::test_env(&[]);
     orvyn_stack::install();
     let db = support::shared_db().await;
+    // switched off in production; the old flow is kept testable behind this setting
+    unsafe { std::env::set_var("ORVYN_AGENTIC_WALLET_CONNECT", "on") };
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-baw.mjs");
     let log = std::env::temp_dir().join(format!("fake-baw-{}.log", std::process::id()));
     let _ = std::fs::remove_file(&log);
