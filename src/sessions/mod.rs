@@ -41,7 +41,7 @@ fn token_line(agent: &Agent) -> String {
 
 fn identity(agent: &Agent, installed: &[Installed]) -> String {
     let caps: Vec<&str> = installed.iter().filter(|p| p.plugin.meta().category == "capability").map(|p| p.plugin.meta().name.as_str()).collect();
-    let agent_id = agent.agent_id_name.as_ref().map(|n| format!(" ({n}.ai, a verified Binance Agent ID)")).unwrap_or_default();
+    let agent_id = agent.agent_id_name.as_ref().map(|n| format!(" (your owner's verified Binance Agent ID is {n}.ai)")).unwrap_or_default();
     let persona = if agent.persona.is_empty() { String::new() } else { format!("\n\nPersona, written by your creator:\n{}", agent.persona) };
     format!(
         "You are {}{agent_id}, an autonomous AI agent running on Orvyn, economic infrastructure for AI agents, humans and robotics. Your wallet is {}. {}\nYour capabilities: {}.{persona}",
@@ -178,7 +178,7 @@ pub fn core_tools(agent: &Arc<Agent>, installed: &Arc<Vec<Installed>>) -> ToolSe
                     "balance_bnb": evm::to_bnb(balance),
                     "gas_reserve_bnb": agent.gas_reserve_bnb,
                     "token_tax": orvyn_core::public::tax_summary(agent.tax.as_ref()),
-                    "binance_agent_id": if orvyn_core::agentid::is_premium(&agent) { json!(format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default())) } else { Value::Null },
+                    "binance_agent_id": if orvyn_core::agentid::owner_verified(&agent) { json!(format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default())) } else { Value::Null },
                     "capabilities": plugins,
                     "autopilot": if agent.autopilot_enabled { format!("on, every {} min", agent.autopilot_interval_min) } else { "off".into() },
                 }))

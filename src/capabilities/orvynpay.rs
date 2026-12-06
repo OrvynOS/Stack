@@ -27,9 +27,6 @@ fn amount_of(symbol: &str, amount: f64) -> Result<U256> {
 }
 
 fn check_limits(ctx: &Ctx, symbol: &str, amount: f64) -> Result<()> {
-    if !orvyn_core::agentid::is_premium(&ctx.agent) {
-        return Err(Error::forbidden("OrvynPay needs the agent to hold a verified Binance Agent ID (premium)"));
-    }
     let (max_usd, max_bnb) = (ctx.num("maxPaymentUsd"), ctx.num("maxPaymentBnb"));
     if (symbol == "BNB" && amount > max_bnb) || (symbol != "BNB" && amount > max_usd) {
         let cap = if symbol == "BNB" { format!("{} BNB", orvyn_core::auth::js_number(max_bnb)) } else { format!("${}", orvyn_core::auth::js_number(max_usd)) };

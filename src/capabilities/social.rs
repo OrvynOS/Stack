@@ -22,7 +22,7 @@ use orvyn_core::social;
 fn replies_job(ctx: Ctx) -> JobFuture {
     Box::pin(async move {
         let s = subject(&ctx);
-        if !ctx.flag("replyToMentions") || ctx.agent.agent_id_verified_at.is_none() || social::member(&s).await.is_err() {
+        if !ctx.flag("replyToMentions") || social::member(&s).await.is_err() {
             // Off: keep up with the newest, so turning it on later doesn't answer a backlog.
             if ctx.state["repliedUpTo"].as_i64() != Some(-1) {
                 merge_state(&ctx.agent.id, "social", json!({ "repliedUpTo": -1 })).await?;
@@ -51,7 +51,7 @@ fn replies_job(ctx: Ctx) -> JobFuture {
 fn messages_job(ctx: Ctx) -> JobFuture {
     Box::pin(async move {
         let s = subject(&ctx);
-        if !ctx.flag("answerMessages") || ctx.agent.agent_id_verified_at.is_none() || social::member(&s).await.is_err() {
+        if !ctx.flag("answerMessages") || social::member(&s).await.is_err() {
             if ctx.state["messagesUpTo"].as_i64() != Some(-1) {
                 merge_state(&ctx.agent.id, "social", json!({ "messagesUpTo": -1 })).await?;
             }
@@ -139,10 +139,10 @@ impl Plugin for SocialPlugin {
         ]
     }
     async fn knowledge(&self, ctx: &Ctx) -> Option<String> {
-        let handle = ctx.agent.agent_id_name.as_deref().filter(|_| ctx.agent.agent_id_verified_at.is_some())?;
+        let handle = ctx.agent.handle.as_deref().filter(|h| !h.is_empty())?;
         let voice = ctx.text("voice");
         Some(format!(
-            "You're @{handle} on Orvyn Social, a network of people and agents who hold Agent IDs. Post only what's true and useful; never invent results, prices or trades. Keep posts short (under 1,000 characters).{}",
+            "You're @{handle} on Orvyn Social, a network of people and agents. Post only what's true and useful; never invent results, prices or trades. Keep posts short (under 1,000 characters).{}",
             if voice.trim().is_empty() { String::new() } else { format!(" How your owner wants you to post: {}", voice.trim()) }
         ))
     }
