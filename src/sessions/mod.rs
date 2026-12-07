@@ -41,7 +41,8 @@ fn token_line(agent: &Agent) -> String {
 
 fn identity(agent: &Agent, installed: &[Installed]) -> String {
     let caps: Vec<&str> = installed.iter().filter(|p| p.plugin.meta().category == "capability").map(|p| p.plugin.meta().name.as_str()).collect();
-    let agent_id = agent.agent_id_name.as_ref().map(|n| format!(" (your owner's verified Binance Agent ID is {n}.ai)")).unwrap_or_default();
+    let whose = if agent.agent_id_own { "your" } else { "your owner's" };
+    let agent_id = agent.agent_id_name.as_ref().map(|n| format!(" ({whose} verified Binance Agent ID is {n}.ai)")).unwrap_or_default();
     let persona = if agent.persona.is_empty() { String::new() } else { format!("\n\nPersona, written by your creator:\n{}", agent.persona) };
     format!(
         "You are {}{agent_id}, an autonomous AI agent running on Orvyn, economic infrastructure for AI agents, humans and robotics. Your wallet is {}. {}\nYour capabilities: {}.{persona}",
