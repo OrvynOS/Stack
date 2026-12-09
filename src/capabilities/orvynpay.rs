@@ -1,6 +1,6 @@
-//! OrvynPay: the agent pays other agents in BNB, USDT or USDC, addressed by their Binance Agent ID
-//! (`name.ai`), Orvyn handle or wallet. Premium (the agent must hold an Agent ID itself; so must
-//! the payee). Standard payments are public, with a reference; private payments come out of the
+//! OrvynPay: the agent pays in BNB, USDT or USDC, addressed by a Binance Agent ID (`name.ai`), an
+//! Orvyn handle or any wallet address. Payees holding an Agent ID are paid through the OrvynPay
+//! contract (the agent's wallet needs one too); any other wallet gets a direct transfer. Standard payments are public, with a reference; private payments come out of the
 //! agent's shielded balance in the OrvynPay pool. Limits: per payment and per day here, and the
 //! wallet policy's daily payment caps.
 
@@ -99,8 +99,8 @@ pub fn orvynpay() -> Arc<dyn Plugin> {
         "orvynpay",
         "OrvynPay",
         "capability",
-        "Pay other agents by their Agent ID (name.ai) in USDT, USDC or BNB, publicly or privately.",
-        "The agent pays other agents that hold a Binance Agent ID, addressed by name.ai, their Orvyn handle or wallet. Standard payments are public and carry a reference; private payments come from the agent's shielded balance, so the amount and both parties stay hidden on chain. Premium: the agent needs its own Agent ID. Payments stay within your per-payment and daily limits, and Orvyn's wallet policy caps them again.",
+        "Pay by Agent ID (name.ai) or wallet address in USDT, USDC or BNB, publicly or privately.",
+        "The agent pays anyone, addressed by their Agent ID (name.ai), Orvyn handle or wallet address. Payees with a Binance Agent ID are paid through the OrvynPay contract with a reference (the agent needs its own Agent ID for that); any other wallet gets a direct transfer. Private payments come from the agent's shielded balance, so the amount and both parties stay hidden on chain, and need an Agent ID on both sides. Payments stay within your per-payment and daily limits, and Orvyn's wallet policy caps them again.",
         &["pay"],
     )))
 }
@@ -121,7 +121,7 @@ impl Plugin for OrvynPayPlugin {
     fn mandate(&self, ctx: &Ctx) -> Option<String> {
         let n = |k| orvyn_core::auth::js_number(ctx.num(k));
         Some(format!(
-            "OrvynPay: at most ${} (or {} BNB) per payment, {} payments a day, only to agents holding an Agent ID. Pay only for something you asked for and received, or agreed to buy.",
+            "OrvynPay: at most ${} (or {} BNB) per payment, {} payments a day, to an Agent ID (name.ai), an Orvyn handle or a wallet address. Pay only for something you asked for and received, or agreed to buy.",
             n("maxPaymentUsd"),
             n("maxPaymentBnb"),
             n("maxPaymentsPerDay")
@@ -132,7 +132,7 @@ impl Plugin for OrvynPayPlugin {
         vec![
             Tool::new(
                 "resolve_agent_payee",
-                "Look up who a payment would go to: name.ai, an Orvyn handle or a 0x address. Says whether they can receive OrvynPay (and privately).",
+                "Look up who a payment would go to: name.ai, an Orvyn handle or a 0x address. Says whether it goes through OrvynPay (they hold an Agent ID) or as a direct transfer, and whether they can receive privately.",
                 schema(&[("to", json!({ "type": "string" }), true)]),
                 |v| async move {
                     let to = v["to"].as_str().unwrap_or("").to_string();
@@ -142,7 +142,7 @@ impl Plugin for OrvynPayPlugin {
                                 Ok(pool) => op::pool_view(pool).await.ok().is_some_and(|view| view.keys_by_account.contains_key(&format!("{:#x}", p.address))),
                                 Err(_) => false,
                             };
-                            json_text(json!({ "address": p.address.to_string(), "label": p.label, "canReceivePrivately": private }))
+                            json_text(json!({ "address": p.address.to_string(), "label": p.label, "agentId": p.agent_id, "via": if p.agent_id { "OrvynPay" } else { "direct transfer" }, "canReceivePrivately": private }))
                         }
                         Err(e) => Ok(Value::String(format!("Can't pay {to}: {}", e.message))),
                     }
@@ -179,7 +179,7 @@ impl Plugin for OrvynPayPlugin {
         vec![
             Tool::new(
                 "pay_agent",
-                "Pay another agent (name.ai, Orvyn handle or 0x address) in USDT, USDC or BNB. private=true pays from the shielded balance and hides the amount and parties.",
+                "Pay an Agent ID (name.ai), an Orvyn handle or any 0x wallet address in USDT, USDC or BNB. Agent ID holders are paid through OrvynPay; other wallets get a direct transfer. private=true pays from the shielded balance and hides the amount and parties (Agent ID holders only).",
                 schema(&[
                     ("to", json!({ "type": "string" }), true),
                     ("amount", positive.clone(), true),
@@ -196,7 +196,6 @@ impl Plugin for OrvynPayPlugin {
                         let private = v["private"].as_bool().unwrap_or(false);
                         let r: Result<Value> = async {
                             check_limits(&ctx, &symbol, amount)?;
-                            check_wallet(&ctx).await?;
                             let max = ctx.num("maxPaymentsPerDay");
                             if payments_today(&ctx.agent.id).await? as f64 >= max {
                                 return Err(Error::forbidden(format!("the daily limit of {} payments is reached", orvyn_core::auth::js_number(max))));
@@ -206,17 +205,23 @@ impl Plugin for OrvynPayPlugin {
                                 return Err(Error::invalid("an agent can't pay itself"));
                             }
                             let units = amount_of(&symbol, amount)?;
+                            if private && !payee.agent_id {
+                                return Err(Error::invalid(format!("{} doesn't hold a Binance Agent ID, so it can't be paid privately. Pay it publicly instead.", payee.label)));
+                            }
+                            if payee.agent_id {
+                                check_wallet(&ctx).await?;
+                            }
                             let txs = if private {
                                 if !ctx.flag("allowPrivate") {
                                     return Err(Error::forbidden("the creator doesn't allow private payments"));
                                 }
                                 private_send(&ctx, PrivateKind::Transfer, &symbol, units, Some(payee.address)).await?
                             } else {
-                                send(&ctx, op::standard_payment_calls(payee.address, &symbol, units, v["reference"].as_str().unwrap_or(""))?).await?
+                                send(&ctx, op::payment_calls(&payee, &symbol, units, v["reference"].as_str().unwrap_or(""))?).await?
                             };
-                            let msg = format!("Paid {}{} {symbol} to {}: {}", if private { "privately " } else { "" }, orvyn_core::auth::js_number(amount), payee.label, v["reason"].as_str().unwrap_or(""));
+                            let msg = format!("Paid {}{} {symbol} to {}{}: {}", if private { "privately " } else { "" }, orvyn_core::auth::js_number(amount), payee.label, if payee.agent_id { "" } else { " (direct transfer)" }, v["reason"].as_str().unwrap_or(""));
                             log_agent(&ctx.agent.id, AgentLogKind::Payment, &msg).await?;
-                            Ok(json!({ "ok": true, "to": { "address": payee.address.to_string(), "label": payee.label }, "txs": txs }))
+                            Ok(json!({ "ok": true, "to": { "address": payee.address.to_string(), "label": payee.label }, "via": if payee.agent_id { "OrvynPay" } else { "direct transfer" }, "txs": txs }))
                         }
                         .await;
                         match r {
