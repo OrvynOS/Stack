@@ -68,7 +68,7 @@ pub async fn flows(token: &str, hours: f64) -> Result<Value> {
     while start <= latest && logs.len() < MAX_LOGS {
         let end = (start + chunk - 1).min(latest);
         let filter = Filter::new().address(addr).event_signature(Transfer::SIGNATURE_HASH).from_block(start).to_block(end);
-        match p.get_logs(&filter).await {
+        match evm::bsc_logs().get_logs(&filter).await {
             Ok(l) => {
                 logs.extend(l);
                 start = end + 1;
